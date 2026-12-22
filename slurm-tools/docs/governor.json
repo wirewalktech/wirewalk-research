@@ -1,0 +1,28 @@
+{
+  "interval": 30,
+  "reservation_user": "root",
+  "budgets": [
+    {
+      "name": "gpfs0-io",
+      "license": "io_gpfs0",
+      "total": 100,
+      "calm": 4,
+      "ramp": 20,
+      "on_probe_error": "hold",
+      "probe": {"type": "latency", "path": "/gpfs/gpfs0/.wwslurm", "bytes": 1048576, "repeat": 3},
+      "levels": [
+        {"above": 0, "allow": 100},
+        {"above": 50, "allow": 60},
+        {"above": 200, "allow": 20}
+      ]
+    },
+    {
+      "name": "site-power",
+      "license": "power_kw",
+      "total": 800,
+      "direct": true,
+      "calm": 1,
+      "probe": {"type": "schedule", "file": "/etc/wwslurm/power-cap.csv", "default": 800}
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "partition": "gpu",
+  "pool": 16,
+  "slurm_min": 4,
+  "inference_min": 2,
+  "inference_max": 8,
+  "nodes_per_replica": 1,
+  "headroom": 1,
+  "step": 2,
+  "cooldown": 600,
+  "interval": 60,
+  "nodeset": "gpu",
+  "slurm_namespace": "slurm",
+  "inference_deployment": "llm-serve",
+  "inference_namespace": "serving"
+}

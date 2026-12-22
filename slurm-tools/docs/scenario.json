@@ -1,0 +1,13 @@
+{
+  "drain": [
+    {"name": "firmware-window", "nodes": "gpu[01-08]", "from": "2027-01-09T06:00", "until": "2027-01-09T12:00"}
+  ],
+  "resume": ["gpu14"],
+  "add_nodes": [{"names": "gpu[17-20]", "like": "gpu01"}],
+  "submit": [
+    {"partition": "gpu", "nodes": 4, "gpus": 16, "cpus": 128, "time": "12h", "priority": "top"}
+  ],
+  "cancel": [],
+  "priority": {},
+  "licenses": {}
+}

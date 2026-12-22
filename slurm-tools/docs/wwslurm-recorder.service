@@ -1,0 +1,15 @@
+[Unit]
+Description=Wirewalk Slurm event recorder
+After=network-online.target slurmctld.service
+Wants=network-online.target
+
+[Service]
+User=slurm
+Environment=WWSLURM_DB=/var/lib/wwslurm/events.db
+ExecStart=/usr/local/bin/wwslurm record --interval 15 --keep-days 90
+Restart=always
+RestartSec=10
+StateDirectory=wwslurm
+
+[Install]
+WantedBy=multi-user.target

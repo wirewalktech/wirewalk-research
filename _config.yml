@@ -7,6 +7,7 @@ plugins:
 exclude:
   - README.md
   - tools
+  - slurm-tools
   - Gemfile
   - Gemfile.lock
   - AGENTS.md

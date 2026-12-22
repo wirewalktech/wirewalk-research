@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wwslurm"
+version = "0.1.0"
+description = "Recorder, explainer, what-if planner and policy helpers for Slurm clusters"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Wirewalk LLC", email = "sales@wirewalk.com" }]
+dependencies = []
+
+[project.scripts]
+wwslurm = "wwslurm.cli:main"
+
+[tool.setuptools]
+packages = ["wwslurm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,3 @@
+day,hour,value
+*,*,800
+mon|tue|wed|thu|fri,14-18,500

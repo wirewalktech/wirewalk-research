@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.so
+*.egg-info/
+build/
+.pytest_cache/
+slurm-*.out

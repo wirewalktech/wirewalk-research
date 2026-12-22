@@ -1,0 +1,82 @@
+---
+layout: default
+title: Slurm tools — explain, replay and what-if for your cluster
+permalink: /tools/slurm/
+description: Open tools for Slurm that record every scheduling change, explain why a job is waiting, test a drain or maintenance window against the live queue, and add checkpoint-aware preemption, storage back-pressure and node trust scoring.
+---
+<style>
+.tool-page pre{background:var(--dark);color:#e8efe9;padding:18px 20px;border-radius:5px;overflow-x:auto;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:18px 0}
+.tool-page code{font:0.92em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.tool-page p code,.tool-page li code,.tool-page td code{background:var(--pale);padding:1px 5px;border-radius:3px}
+.tool-page table{margin:18px 0}.tool-page th,.tool-page td{text-align:left;padding:9px 12px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}
+.tool-page .scroll{overflow-x:auto}
+</style>
+<div class="wrap"><header class="page-head"><p class="eyebrow">Open tools · Slurm</p><h1>Ask your scheduler why.</h1><p>Slurm tells you a job is pending for <code>Priority</code>. These tools tell you which job is holding the nodes, when it lets go, and what happens to the queue if you drain a rack on Saturday.</p><div class="actions"><a class="button" href="https://github.com/wirewalktech/wirewalk-research/tree/main/slurm-tools">Get the code ↗</a><a class="text-link" href="/contact/?service=research-hpc-assessment">Have us set it up →</a></div></header></div>
+
+<section class="section pale"><div class="wrap sector-grid">
+<article><h3>Explain</h3><p>Why is this job waiting? A chain of causes: the limit or the nodes, who holds them, when they free up, and how much of the wait is other jobs ahead in line.</p></article>
+<article><h3>What-if</h3><p>Test a drain, a maintenance window, new nodes or a large submission against the queue as it stands. See which jobs slip and by how much before you commit.</p></article>
+<article><h3>Record and replay</h3><p>Every change to jobs, nodes, reservations and licenses goes into a small local database. Scroll back to 2 a.m. Tuesday and see the cluster as it was.</p></article>
+<article><h3>Lost-work preemption</h3><p>A preempt plugin that takes the job with the least to lose. Jobs report their checkpoints; the one that saved thirty seconds ago goes before the one nine hours in.</p></article>
+<article><h3>Storage and power budgets</h3><p>When the filesystem is saturated or the site nears its power cap, I/O-heavy and power-hungry jobs wait in the queue. Running work is never touched.</p></article>
+<article><h3>Node trust score</h3><p>Xid errors, memory faults, link drops and failed jobs take points off a node. The effect fades as it runs clean. Long jobs go to trusted nodes first.</p></article>
+<article><h3>Job fingerprints</h3><p>Recognises a script you have run before. Suggests time and memory from what it used, and warns when the same job keeps dying the same way.</p></article>
+<article><h3>Slinky tide controller</h3><p>For Slurm on Kubernetes: lends idle GPU nodes to inference and returns them the moment training jobs queue up.</p></article>
+</div></section>
+
+<section class="section wrap tool-page"><div class="prose">
+<p class="eyebrow">Usage</p>
+<h2>Install</h2>
+<p>Python 3.9 or later, no dependencies. It needs <code>scontrol</code> on the path and a Slurm that prints JSON (23.02 or later).</p>
+<pre>git clone https://github.com/wirewalktech/wirewalk-research
+cd wirewalk-research/slurm-tools
+pip install .</pre>
+
+<h2>Start recording</h2>
+<p>Run the recorder on any host that can reach the controller. It only reads.</p>
+<pre>export WWSLURM_DB=/var/lib/wwslurm/events.db
+wwslurm record --interval 15 --keep-days 90</pre>
+
+<h2>Explain a pending job</h2>
+<pre>$ wwslurm explain 4
+Job 4 (ablation) by root: PENDING, asks for 1 node(s), 1 CPU(s), 4 GPU(s), limit 2h00m, partition gpu.
+Waiting 8s. Slurm reason: Priority. Higher-priority jobs are ahead of this one.
+Partition gpu has 4 node(s). 3 can run this job (0 have room right now, 3 are busy).
+  1 out of service, IDLE+DRAIN (Xid 79 on GPU 2): gpu04
+Planned start: 2026-12-22 11:48:44 (in 1h29m) on gpu03.
+  It starts when job 2 (root, running, reaches its limit 2026-12-22 11:48:44) releases gpu03.
+Priority is not the cause: even first in line it would wait for those resources.</pre>
+
+<h2>Test a change before you make it</h2>
+<pre>$ wwslurm whatif --drain 'gpu[01-02]' --start +3h --until +7h
+Planned 2 pending job(s) from state at 2026-12-22 10:18:56.
+Delayed: 1   sooner: 0   can no longer be placed: 0
+Median delay 3h00m, worst 3h00m, 9.0 node-hours pushed back.
+Running job 1 holds gpu[01-02] until 2026-12-22 14:18:44, past the start of the drain window.
+
+  JOBID     USER        N  WAS                 NOW                 CHANGE
+  3         root        3  2026-12-22 14:18:44 2026-12-22 17:18:56 +3h00m</pre>
+<p>Other changes: <code>--resume</code>, <code>--add-nodes</code>, <code>--submit</code>, <code>--cancel</code>, <code>--priority</code>, or a scenario file. <code>--fail-over 2h</code> exits non-zero when any job slips more than two hours, so the check can gate a change request.</p>
+
+<h2>Look back</h2>
+<pre>wwslurm replay --at="2026-12-22 02:00"      # the cluster at that moment
+wwslurm replay --events --since=-6h         # every change in the last six hours
+wwslurm history node gpu04                  # one node's record</pre>
+
+<h2>Policies</h2>
+<div class="scroll"><table>
+<tr><th>Policy</th><th>Turn it on</th></tr>
+<tr><td>Lost-work preemption</td><td>Build <code>plugins/preempt_lostwork</code> against your Slurm source, set <code>PreemptType=preempt/lostwork</code>, and have jobs run <code>wwslurm ckpt</code> after each checkpoint.</td></tr>
+<tr><td>Storage and power budgets</td><td>Define <code>Licenses=io_gpfs0:100,power_kw:800</code>, install <code>job_submit.lua</code>, run <code>wwslurm gov governor.json --apply --loop</code>.</td></tr>
+<tr><td>Node trust score</td><td><code>wwslurm trust --apply</code> from a timer. Long jobs add <code>--constraint=ww_trusted</code>.</td></tr>
+<tr><td>Job fingerprints</td><td><code>wwslurm fp ingest</code> nightly; users run <code>wwslurm fp advise job.sh</code> before submitting.</td></tr>
+<tr><td>Slinky tide controller</td><td><code>wwslurm tide tide.json --loop --apply</code> next to a StatefulSet-mode NodeSet.</td></tr>
+</table></div>
+<p>Everything that changes cluster state prints its commands and does nothing until you add <code>--apply</code>. The <a href="https://github.com/wirewalktech/wirewalk-research/blob/main/slurm-tools/README.md">full reference</a> covers configuration, behaviour and limits for each piece.</p>
+
+<h2>What it has been run on</h2>
+<p>The recorder, explainer, planner, budget governor, trust scoring and preemption plugin were run end to end on a real Slurm 25.11 controller with eight nodes on one host, alongside 50 unit tests. Planned start times matched Slurm's own backfill estimates within a minute. In a side-by-side test the stock preempt plugin requeued the first two jobs in the list; the lost-work plugin requeued the two that had just checkpointed.</p>
+<p>Not yet verified: a production-size cluster, a live GPFS filesystem behind the <code>mmpmon</code> probe, a live accounting database behind job fingerprints, and a Kubernetes cluster behind the tide controller. The README lists the status of each piece, and the test scripts are in the repository so you can repeat every check on your own build.</p>
+<div class="note">The planner forecasts from time limits, as Slurm's backfill does, and does not model accounting limits, fair-share drift or preemption. Use it to compare two scenarios rather than to promise a start time.</div>
+<p style="margin-top:28px"><a class="button" href="/contact/?service=research-hpc-assessment">Talk to us about your cluster ↗</a></p>
+</div></section>
