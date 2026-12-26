@@ -15,6 +15,7 @@ Slurm does not ship with.
 | **Job fingerprints** | Recognises a job you ran before; sizes time and memory from history; warns about repeat failures | `wwslurm fp advise job.sh` |
 | **Tide controller** | On Slinky, lends idle GPU nodes to inference and takes them back when the queue fills | `wwslurm tide` |
 | **Workload table** | Slurm jobs and Kubernetes pods on the same nodes, in one list | `wwslurm workloads` |
+| **Kernel probes** | Per-job GPFS/Lustre/NFS I/O, automatic checkpoint detection, hardware faults as they happen, and a job-first CPU scheduler, all as eBPF | `wwslurm knode` ([`kernel/`](kernel/README.md)) |
 
 Python 3.9 or later, standard library only. The preemption plugin is C and the
 job-submit hook is Lua, both built against your Slurm.
@@ -31,6 +32,7 @@ Read this before you install anything on a cluster people depend on.
 | Node trust score | Scoring is unit-tested; applying weights and features was run on the test cluster, and a job asking for `ww_trusted` avoided the suspect node. Log patterns are tested against sample kernel lines. |
 | Job fingerprints | Unit-tested, including parsing of `sacct -P` output. Not yet run against a live `slurmdbd`. The memory-shrink command uses the running-job memory update added in Slurm 26.05 and has not been run on 26.05. |
 | Tide controller, workload table | Decision logic is unit-tested. Not yet run against a Kubernetes cluster. |
+| Kernel probes (`kernel/`) | The eBPF programs compile clean but have never been loaded into a kernel; the build environment refuses the `bpf()` call. Their user-space side is unit-tested. Run `kernel/selftest.sh` on one node first. |
 
 None of this has run on a production cluster yet. Start with the recorder and
 `explain`, which only read. Everything that changes cluster state prints the
@@ -39,7 +41,7 @@ commands it would run and does nothing until you add `--apply`.
 Run the checks yourself:
 
 ```sh
-python3 -m pytest                                   # 50 unit tests, a few seconds
+python3 -m pytest                                   # 64 unit tests, a few seconds
 SLURM_PREFIX=/opt/slurm tests/integration/run.sh    # 19 end-to-end checks, about five minutes
 ```
 
@@ -375,6 +377,7 @@ put it there.
 
 ```
 wwslurm/            the Python package
+kernel/             eBPF programs, Makefile and selftest.sh for the kernel probes
 plugins/preempt_lostwork/   C plugin and Makefile
 plugins/job_submit/         job_submit.lua
 tests/              unit tests; tests/data holds JSON captured from Slurm 25.11

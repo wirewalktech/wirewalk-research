@@ -125,7 +125,14 @@ def probe_fixed(cfg: dict, memo: dict) -> float:
     return float(cfg["value"])
 
 
-PROBES = {"latency": probe_latency, "command": probe_command, "file": probe_file,
+def probe_jobio(cfg: dict, memo: dict) -> float:
+    """Measured per-job filesystem load from the kernel probe, summed across nodes."""
+    from .kernel import probe_jobio as _probe
+
+    return _probe(cfg, memo)
+
+
+PROBES = {"jobio": probe_jobio, "latency": probe_latency, "command": probe_command, "file": probe_file,
           "mmpmon": probe_mmpmon, "schedule": probe_schedule, "fixed": probe_fixed}
 
 

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, fingerprint, governor, tide, trust
+from . import __version__, fingerprint, governor, kernel, tide, trust
 from .collect import collect_live, load_snapshot, save_snapshot
 from .explain import explain
 from .planner import INF, apply_scenario, compare, plan
@@ -287,20 +287,68 @@ def cmd_ckpt(args) -> int:
     jid = args.job or os.environ.get("SLURM_JOB_ID")
     if not jid:
         sys.exit("Not inside a job and no --job given.")
-    res = subprocess.run(["scontrol", "show", "job", jid, "--json"], capture_output=True, text=True)
-    comment = ""
-    if res.returncode == 0:
-        try:
-            comment = json.loads(res.stdout)["jobs"][0].get("comment") or ""
-        except (ValueError, KeyError, IndexError):
-            comment = ""
-    import re
-    comment = re.sub(r"\s*ckpt=\d+", "", comment).strip()
-    new = (comment + " " if comment else "") + f"ckpt={int(time.time())}"
-    res = subprocess.run(["scontrol", "update", f"JobId={jid}", f"Comment={new}"], capture_output=True, text=True)
-    if res.returncode != 0:
-        print(res.stderr.strip(), file=sys.stderr)
-    return res.returncode
+    return kernel.mark_checkpoint(jid, int(time.time()))
+
+
+def cmd_knode(args) -> int:
+    """Kernel probes on a compute node."""
+    a = args.action
+    if a == "check":
+        bad = 0
+        for what, ok, detail in kernel.preflight():
+            print(f"  {'ok  ' if ok else 'NO  '} {what:<24} {detail}")
+            bad += 0 if ok else 1
+        return 1 if bad else 0
+    if a == "load":
+        kernel.load_all(args.objects, watch=args.fs or kernel.DEFAULT_WATCH, all_fs=args.all_fs,
+                        ckpt_min_mb=args.ckpt_min_mb, faults=not args.no_faults)
+        return 0
+    if a == "unload":
+        kernel.unload_all()
+        return 0
+    if a == "top":
+        if args.dir:
+            rows, fresh, stale = kernel.cluster_rates(args.dir)
+            print(f"{fresh} node(s) reporting" + (f", {stale} stale" if stale else ""))
+        else:
+            scope = kernel.find_scope()[0]
+            first = kernel.read_io(kernel.dump(kernel.map_path("wwjob", "ww_io")), kernel.jobs_by_cgid(scope))
+            time.sleep(args.interval)
+            cur = kernel.read_io(kernel.dump(kernel.map_path("wwjob", "ww_io")), kernel.jobs_by_cgid(scope))
+            rows = kernel.io_rates(first, cur, args.interval)
+        print(f"  {'JOB':<12}{'FS':<10}{'READ MB/s':>10}{'WRITE MB/s':>11}{'CALLS/s':>10}{'OPEN+SYNC/s':>12}")
+        for r in rows[: args.limit]:
+            print(f"  {r['job']:<12}{r['fs']:<10}{r['read_mb_s']:>10.1f}{r['write_mb_s']:>11.1f}"
+                  f"{r['ops_s']:>10.0f}{r['meta_s']:>12.0f}")
+        return 0
+    if a == "agent":
+        state: dict = {}
+        while True:
+            try:
+                kernel.agent_step(state, args.io_dir, args.faults, not args.no_mark,
+                                  None if args.any_large_file else args.pattern)
+            except kernel.KernelError as exc:
+                print(f"agent: {exc}", file=sys.stderr, flush=True)
+            if args.once:
+                return 0
+            time.sleep(args.interval)
+    if a == "sched-load":
+        kernel.sched_load(os.path.join(args.objects, "wwsched.bpf.o"))
+        print("wwsched registered:", kernel.sched_state())
+        return 0
+    if a == "sched-unload":
+        print("wwsched unloaded" if kernel.sched_unload() else "wwsched was not loaded")
+        return 0
+    if a == "sched-status":
+        st = kernel.sched_state()
+        print(st)
+        if st.get("ops") == "wwsched":
+            stats = kernel.read_sched_stats(kernel.parse_dump(
+                kernel.bpftool("-j", "map", "dump", "name", "ww_sched_stats")))
+            for k, v in stats.items():
+                print(f"  {k:<18}{v}")
+        return 0
+    return 1
 
 
 def cmd_tide(args) -> int:
@@ -448,6 +496,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--job")
     p.set_defaults(fn=cmd_ckpt)
 
+    p = sub.add_parser("knode", help="kernel probes on a compute node: per-job I/O, checkpoints, faults, scheduler")
+    p.add_argument("action", choices=["check", "load", "unload", "top", "agent", "sched-load", "sched-unload",
+                                      "sched-status"])
+    p.add_argument("--objects", default="/usr/local/lib/wwslurm/bpf", help="directory holding the *.bpf.o files")
+    p.add_argument("--fs", action="append", help="filesystem to count (name or magic); repeatable")
+    p.add_argument("--all-fs", action="store_true", help="count every filesystem")
+    p.add_argument("--ckpt-min-mb", type=int, default=64, help="closed files this large count as checkpoints")
+    p.add_argument("--no-faults", action="store_true")
+    p.add_argument("--interval", type=float, default=10)
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--dir", help="top: read every node's rate file from this directory")
+    p.add_argument("--io-dir", help="agent: publish this node's per-job rates here (shared directory)")
+    p.add_argument("--faults", help="agent: append fault events to this JSON-lines file")
+    p.add_argument("--no-mark", action="store_true", help="agent: do not report checkpoints to Slurm")
+    p.add_argument("--pattern", default=kernel.DEFAULT_CKPT_PATTERN,
+                   help="agent: file names that count as checkpoints (regex)")
+    p.add_argument("--any-large-file", action="store_true", help="agent: skip the file-name test")
+    p.add_argument("--once", action="store_true")
+    p.set_defaults(fn=cmd_knode)
+
     p = sub.add_parser("tide", help="Slinky: lend idle GPU nodes to inference and take them back")
     p.add_argument("config")
     src(p)
@@ -469,7 +537,7 @@ def main(argv=None) -> int:
         return args.fn(args) or 0
     except BrokenPipeError:
         return 0
-    except (RuntimeError, FileNotFoundError) as exc:
+    except (RuntimeError, FileNotFoundError, PermissionError) as exc:
         print(f"wwslurm: {exc}", file=sys.stderr)
         return 1
 

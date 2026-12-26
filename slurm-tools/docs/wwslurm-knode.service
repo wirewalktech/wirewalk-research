@@ -1,0 +1,15 @@
+[Unit]
+Description=Wirewalk Slurm kernel probes (per-job I/O, checkpoints, faults)
+After=slurmd.service
+Wants=slurmd.service
+
+[Service]
+ExecStartPre=/usr/local/bin/wwslurm knode load --objects /usr/local/lib/wwslurm/bpf
+ExecStart=/usr/local/bin/wwslurm knode agent --io-dir /gpfs/gpfs0/.wwslurm/io --faults /var/lib/wwslurm/faults.jsonl --interval 10
+ExecStopPost=/usr/local/bin/wwslurm knode unload
+Restart=on-failure
+RestartSec=15
+StateDirectory=wwslurm
+
+[Install]
+WantedBy=multi-user.target

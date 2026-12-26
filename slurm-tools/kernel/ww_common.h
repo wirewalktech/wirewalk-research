@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* Shared definitions for the Wirewalk Slurm kernel probes.
+ * The struct layouts here are read from user space by wwslurm/kernel.py;
+ * change both together.
+ */
+#ifndef WW_COMMON_H
+#define WW_COMMON_H
+
+/* ww_cfg[0]: where Slurm's job cgroups live (cgroup v2).
+ * scope_cgid/scope_level identify the directory that holds job_<id>
+ * (normally system.slice/slurmstepd.scope, level 2). A task belongs to a job
+ * when its ancestor at scope_level is that cgroup; the job is the ancestor one
+ * level below. Set from user space after load; zero means "not configured",
+ * and the probes then count nothing.
+ */
+struct ww_cfg {
+	__u64 scope_cgid;
+	__u32 scope_level;
+	__u32 all_fs;		/* 1: count every filesystem, not just ww_fs */
+	__u64 ckpt_min_bytes;	/* a closed file this large counts as a checkpoint */
+};
+
+struct ww_io_key {
+	__u64 cgid;		/* job cgroup id */
+	__u64 magic;		/* superblock magic of the filesystem */
+};
+
+struct ww_io_val {
+	__u64 rbytes;
+	__u64 wbytes;
+	__u64 rcalls;
+	__u64 wcalls;
+	__u64 opens;
+	__u64 fsyncs;
+};
+
+#define WW_NAME_LEN 48
+
+struct ww_wr_val {		/* per open file being written by a job */
+	__u64 cgid;
+	__u64 bytes;
+	char name[WW_NAME_LEN];
+};
+
+struct ww_ckpt_val {		/* last checkpoint-sized file a job closed */
+	__u64 mono_ns;		/* CLOCK_MONOTONIC at close */
+	__u64 bytes;
+	__u64 count;
+	char name[WW_NAME_LEN];
+};
+
+/* Fault log: a ring of the last WW_FAULT_SLOTS events. ww_fault_seq[0] is the
+ * number of events ever written; event n lives in slot n % WW_FAULT_SLOTS. */
+#define WW_FAULT_SLOTS 256
+#define WW_FAULT_TEXT 104
+
+enum ww_fault_kind {
+	WW_FAULT_MC_CORRECTED = 1,	/* EDAC memory error, corrected */
+	WW_FAULT_MC_UNCORRECTED = 2,	/* EDAC memory error, uncorrected or fatal */
+	WW_FAULT_MCE_CORRECTED = 3,	/* machine check, corrected */
+	WW_FAULT_MCE_UNCORRECTED = 4,	/* machine check, uncorrected */
+	WW_FAULT_CONSOLE = 5,		/* kernel log line (NVIDIA Xid) */
+	WW_FAULT_LINK_DOWN = 6,		/* network interface lost carrier */
+};
+
+struct ww_fault_ev {
+	__u64 mono_ns;
+	__u32 kind;
+	__u32 cpu;
+	__u64 arg;			/* kind-specific: error count, MCi_STATUS, ... */
+	char text[WW_FAULT_TEXT];
+};
+
+#endif

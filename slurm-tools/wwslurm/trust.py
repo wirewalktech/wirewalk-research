@@ -21,6 +21,8 @@ DEFAULT_WEIGHTS = {
     "xid_memory": 20,       # 63/64 row remap / page retirement events
     "xid_other": 4,         # mostly application faults (13, 31, 43, 45)
     "ecc_uncorrected": 40,
+    "mce_uncorrected": 40,  # machine check with the UC bit set
+    "mce_corrected": 2,
     "ecc_corrected": 2,
     "link_flap": 10,
     "thermal": 6,
