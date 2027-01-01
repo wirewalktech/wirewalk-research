@@ -1,6 +1,7 @@
 # Kernel probes
 
-Four eBPF programs that give the scheduler tools facts only the kernel has.
+eBPF programs that give the scheduler tools facts only the kernel has, plus
+per-job power from counters the node already exposes.
 They attach to a running kernel through `bpftool`; there is no kernel module
 to build against each kernel version and nothing to rebuild on a kernel
 update.
@@ -11,6 +12,10 @@ update.
 | `wwjob` (checkpoints) | A job closing a large file it just wrote | `ckpt=<time>` in the job comment, read by `preempt/lostwork` |
 | `wwfault_*` | EDAC memory errors, machine checks, NVIDIA Xid lines, links losing carrier | JSON lines for `wwslurm trust --events` |
 | `wwsched` | Which runnable tasks belong to a job | A sched_ext CPU scheduler that runs job tasks first |
+| `wwnet` | Bytes and packets per job over the kernel network stack | `wwslurm knode net` |
+| `wwstray` | User programs started outside any job | A log of strays; optionally refuses them |
+| `wwoom` | An OOM victim's memory breakdown at the moment it was chosen | JSON lines with a plain-English verdict |
+| (no probe) | RAPL and GPU power, split by each job's CPU time and GPU use | `wwslurm knode energy`; the governor's `jobpower` probe |
 
 ## Status: compiled, not yet loaded
 
@@ -18,13 +23,15 @@ update.
 in refuses the `bpf()` system call, has cgroup v1 and has no sched_ext. What
 has been checked:
 
-- All six objects compile clean with `-Wall -Werror` (clang 18, CO-RE),
+- All nine objects compile clean with `-Wall -Werror` (clang 18, CO-RE),
   `wwsched` against the sched_ext project's headers.
-- The user-space side has 14 unit tests: map decoding in the byte format
+- The user-space side has 27 unit tests: map decoding in the byte format
   `bpftool` prints, struct layouts compared with the C compiler's, cgroup
   lookup, rate maths, checkpoint and fault handling, the governor probe.
-- The `ras:mc_event` and `printk:console` tracepoint layouts the fault
-  programs rely on were read from a live 6.18 kernel and match.
+- The `ras:mc_event`, `printk:console` and `oom:mark_victim` tracepoint
+  layouts the programs rely on were read from a live 6.18 kernel and match.
+- Per-job energy needs no eBPF. Its arithmetic is unit-tested against made-up
+  RAPL, cgroup and `nvidia-smi` data; it has not read a real RAPL counter.
 
 What has not: the kernel verifier's opinion of each program, attachment,
 whether counters match real I/O, the `bpftool` command lines, and everything
@@ -48,7 +55,7 @@ On one build host with clang, bpftool and libbpf headers:
 ```sh
 cd slurm-tools/kernel
 make vmlinux.h          # types of the running kernel
-make                    # wwjob.bpf.o and wwfault_*.bpf.o
+make                    # wwjob, wwfault_*, wwnet, wwstray, wwoom
 make sched SCX_INC=/path/to/scx/scheds/include     # wwsched.bpf.o, optional
 install -D -t /usr/local/lib/wwslurm/bpf *.bpf.o
 ```
@@ -162,6 +169,100 @@ noise, with a system daemon deliberately kept busy) and compare run-to-run
 variation with and without it. It uses one global queue per tier, which will
 not scale to very large core counts; treat it as a starting point for
 measurement and not something to roll out.
+
+## Per-job network accounting
+
+```sh
+wwslurm knode load --with oom,net
+wwslurm knode net          # RX and TX Mbit/s and packets per second, per job
+```
+
+`wwnet` attaches to the cgroup that holds Slurm's job cgroups and counts every
+packet by the job that owns the socket. It always lets the packet through.
+
+It sees the kernel network stack only. RDMA and other kernel-bypass traffic
+never passes through it, so on an InfiniBand cluster this is IPoIB and
+Ethernet: dataset downloads, object storage, NFS over TCP, a job talking to
+the internet. It does not show MPI over verbs.
+
+## Strays: user programs outside any job
+
+```sh
+wwslurm knode load --with oom,strays                 # record only
+wwslurm knode strays                                 # who ran what, how often
+wwslurm knode load --with strays --enforce --allow-uid 1200    # refuse them
+```
+
+`pam_slurm_adopt` covers SSH. It does not cover cron, `systemd --user`
+services, or anything else that starts a user's program without a login.
+`wwstray` checks every exec by an ordinary user: if the task is not inside a
+job cgroup, it is recorded, and with `--enforce` the exec fails with
+"Operation not permitted".
+
+Run it in record-only mode for at least a week and read the list before you
+consider enforcing. You will find things you want to keep: monitoring agents
+under service accounts with high uids, a license daemon, an admin's own
+tools. Add those uids with `--allow-uid`. System accounts below `--uid-min`
+(default 1000) and root are never checked.
+
+Enforcement on a login node would lock every user out, since nobody there is
+in a job. It is for compute nodes only. It needs `CONFIG_BPF_LSM` and `bpf` in
+the kernel's active LSM list (`cat /sys/kernel/security/lsm`); on many
+distributions that means adding `lsm=...,bpf` to the kernel command line and
+rebooting.
+
+## OOM forensics
+
+Slurm tells you a job ended `OUT_OF_MEMORY`. `wwoom` records what the victim's
+memory was made of when the kernel chose it, and the agent turns that into a
+sentence:
+
+```sh
+wwslurm knode agent --ooms /var/lib/wwslurm/ooms.jsonl ...
+```
+
+| The victim's memory was mostly | What it means |
+|---|---|
+| Its own allocations | The job needs more memory than it asked for, or it leaks |
+| Shared memory | Files in `/dev/shm` or a tmpfs scratch, which count against the job |
+| File-backed pages | The job maps files; reading in smaller pieces helps more than a bigger request |
+| Its own allocations, and not in a job | The node ran out, not a job's limit |
+
+The thresholds behind those sentences (half of resident memory) are a rule of
+thumb. The record keeps the raw numbers. Needs kernel 6.8 or later, where the
+tracepoint carries the breakdown; the loader checks and skips it otherwise.
+
+## Per-job energy
+
+```sh
+wwslurm knode energy                   # this node, over ten seconds
+wwslurm knode agent --power-dir /gpfs/gpfs0/.wwslurm/power ...
+wwslurm knode energy --dir /gpfs/gpfs0/.wwslurm/power     # whole cluster
+```
+
+No eBPF here. CPU and memory power come from the RAPL counters under
+`/sys/class/powercap` and are divided between jobs by the CPU time each job's
+cgroup used. GPU power comes from `nvidia-smi` and goes to the job whose
+processes are on the card. Power that belongs to system work or to idle
+hardware is reported as unattributed and is not spread over jobs.
+
+This gives the power budget a measurement in place of the per-job estimate
+attached at submit time:
+
+```json
+{"name": "site-power", "license": "power_kw", "total": 800, "calm": 3,
+ "probe": {"type": "jobpower", "dir": "/gpfs/gpfs0/.wwslurm/power", "expect_nodes": 64, "min_nodes": 48},
+ "levels": [{"above": 0, "allow": 800}, {"above": 520, "allow": 650}, {"above": 580, "allow": 500}]}
+```
+
+`expect_nodes` scales the total up for nodes that have not reported, so a
+stopped agent does not read as a power saving.
+
+RAPL and `nvidia-smi` do not see fans, power supplies, drives or network
+cards. The sum will sit below a PDU reading by a margin that is steady for a
+node type; measure it once and pass it as `--overhead` (for example 1.15).
+Splitting CPU power by CPU time is an approximation: a job running AVX-512 on
+eight cores draws more than one idling in a spin loop on the same eight.
 
 ## Removing everything
 

@@ -226,7 +226,9 @@ def load_all(obj_dir: str, watch=DEFAULT_WATCH, all_fs: bool = False, ckpt_min_m
 
 
 def unload_all(log=print) -> None:
-    for name in ("wwjob",) + FAULT_OBJECTS:
+    if unload_net():
+        log("wwnet detached and unloaded")
+    for name in ("wwjob", "wwoom", "wwstray") + FAULT_OBJECTS:
         if unload(name):
             log(f"{name} unloaded")
     for m in ("ww_fault_log", "ww_fault_seq"):
@@ -507,4 +509,247 @@ def agent_step(state: dict, io_dir: str | None, faults_file: str | None, mark: b
                 for e in events:
                     fh.write(json.dumps(e) + "\n")
             result["faults"] = events
+    return result
+
+
+# ============================================================================
+# Second set of probes: network accounting, strays, OOM forensics
+# ============================================================================
+NET_VAL = struct.Struct("<4Q")
+NET_FIELDS = ("rx_bytes", "tx_bytes", "rx_pkts", "tx_pkts")
+STRAY_CFG = struct.Struct("<QIIII")
+STRAY_EV = struct.Struct("<QIIII16s64s")
+OOM_EV = struct.Struct("<QQIIQQQQ16s")
+EVT_SLOTS = 256
+EXTRAS = ("oom", "net", "strays")
+
+
+def oom_format_ok(tracing: str = "/sys/kernel/tracing") -> tuple[bool, str]:
+    """wwoom reads the victim's memory breakdown from fixed offsets (kernel 6.8+ layout)."""
+    path = os.path.join(tracing, "events", "oom", "mark_victim", "format")
+    if not os.path.exists(path):
+        return False, "oom:mark_victim tracepoint absent (or tracefs not mounted)"
+    with open(path) as fh:
+        text = fh.read()
+    want = {"total_vm": 16, "anon_rss": 24, "file_rss": 32, "shmem_rss": 40, "uid": 48}
+    for field, off in want.items():
+        m = re.search(rf"\b{field};\s*offset:(\d+);", text)
+        if not m:
+            return False, f"this kernel's mark_victim has no {field} field (needs 6.8 or later)"
+        if int(m.group(1)) != off:
+            return False, f"{field} at offset {m.group(1)}, expected {off}"
+    return True, "memory breakdown fields at the expected offsets"
+
+
+def lsm_bpf_active(path: str = "/sys/kernel/security/lsm") -> tuple[bool, str]:
+    if not os.path.exists(path):
+        return False, "securityfs not mounted; cannot tell whether the bpf LSM is active"
+    lsms = open(path).read().strip().split(",")
+    if "bpf" in lsms:
+        return True, "bpf is in the active LSM list"
+    return False, f"bpf is not in the active LSM list ({','.join(lsms)}); add lsm=...,bpf to the kernel command line"
+
+
+def preflight_extras(tracing: str = "/sys/kernel/tracing") -> list[tuple[str, bool, str]]:
+    ok, why = oom_format_ok(tracing)
+    out = [("oom:mark_victim layout", ok, why)]
+    ok, why = lsm_bpf_active()
+    out.append(("bpf LSM (for strays)", ok, why))
+    rapl = bool(glob.glob("/sys/class/powercap/intel-rapl:*"))
+    out.append(("RAPL energy counters", rapl, "/sys/class/powercap" if rapl else "absent; per-job CPU power unavailable"))
+    import shutil
+    smi = shutil.which("nvidia-smi")
+    out.append(("nvidia-smi", bool(smi), smi or "not found; per-job GPU power unavailable"))
+    return out
+
+
+def _pinned_prog(pin: str, needle: str) -> str:
+    for name in sorted(os.listdir(pin)):
+        if needle in name and name != "maps":
+            return os.path.join(pin, name)
+    raise KernelError(f"no pinned program matching '{needle}' under {pin}")
+
+
+def load_net(obj_dir: str, cgroot: str = CGROOT, pin_root: str = PIN_ROOT) -> str:
+    """Load wwnet and attach it to the cgroup that holds the job cgroups."""
+    scope, level, _ = find_scope(cgroot)
+    pin = os.path.join(pin_root, "wwnet")
+    if os.path.exists(pin):
+        raise KernelError("wwnet is already loaded; unload it first")
+    os.makedirs(pin_root, exist_ok=True)
+    bpftool("prog", "loadall", os.path.join(obj_dir, "wwnet.bpf.o"), pin, "pinmaps", os.path.join(pin, "maps"))
+    bpftool("map", "update", "pinned", map_path("wwnet", "ww_net_cfg", pin_root), "key", "hex",
+            *hexargs(struct.pack("<I", 0)), "value", "hex", *hexargs(struct.pack("<I", level + 1)))
+    for direction in ("ingress", "egress"):
+        bpftool("cgroup", "attach", scope, f"cgroup_inet_{direction}", "pinned", _pinned_prog(pin, direction), "multi")
+    return scope
+
+
+def unload_net(cgroot: str = CGROOT, pin_root: str = PIN_ROOT) -> bool:
+    pin = os.path.join(pin_root, "wwnet")
+    if not os.path.exists(pin):
+        return False
+    try:
+        scope = find_scope(cgroot)[0]
+        for direction in ("ingress", "egress"):  # a cgroup attachment outlives its pin, so detach first
+            bpftool("cgroup", "detach", scope, f"cgroup_inet_{direction}", "pinned", _pinned_prog(pin, direction),
+                    check=False)
+    except KernelError:
+        pass
+    return unload("wwnet", pin_root)
+
+
+def load_strays(obj_dir: str, enforce: bool = False, uid_min: int = 1000, allow_uids=(), cgroot: str = CGROOT,
+                pin_root: str = PIN_ROOT) -> None:
+    ok, why = lsm_bpf_active()
+    if not ok:
+        raise KernelError(why)
+    _, level, cgid = find_scope(cgroot)
+    load_object(os.path.join(obj_dir, "wwstray.bpf.o"), "wwstray", pin_root)
+    for uid in allow_uids:  # fill the allow list before the check is switched on
+        bpftool("map", "update", "pinned", map_path("wwstray", "ww_stray_allow", pin_root), "key", "hex",
+                *hexargs(struct.pack("<I", int(uid))), "value", "hex", "01")
+    val = STRAY_CFG.pack(cgid, level, 1 if enforce else 0, uid_min, 0)
+    bpftool("map", "update", "pinned", map_path("wwstray", "ww_stray_cfg", pin_root), "key", "hex",
+            *hexargs(struct.pack("<I", 0)), "value", "hex", *hexargs(val))
+
+
+def load_oom(obj_dir: str, cgroot: str = CGROOT, pin_root: str = PIN_ROOT) -> None:
+    ok, why = oom_format_ok()
+    if not ok:
+        raise KernelError(why)
+    _, level, cgid = find_scope(cgroot)
+    load_object(os.path.join(obj_dir, "wwoom.bpf.o"), "wwoom", pin_root)
+    write_cfg(map_path("wwoom", "ww_oom_cfg", pin_root), cgid, level, False, 0)
+
+
+def read_net(entries, jobs: dict[int, str]) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for key, vals in entries:
+        (cgid,) = struct.unpack("<Q", key[:8])
+        tot = out.setdefault(jobs.get(cgid, f"cg{cgid}"), dict.fromkeys(NET_FIELDS, 0))
+        for v in vals:
+            for f, n in zip(NET_FIELDS, NET_VAL.unpack(v[:NET_VAL.size])):
+                tot[f] += n
+    return out
+
+
+def net_rates(prev: dict, cur: dict, seconds: float) -> list[dict]:
+    rows = []
+    if seconds <= 0:
+        return rows
+    for job, c in cur.items():
+        p = prev.get(job, dict.fromkeys(NET_FIELDS, 0))
+        d = {f: c[f] - p[f] for f in NET_FIELDS}
+        if any(v < 0 for v in d.values()):
+            d = dict(c)
+        if not any(d.values()):
+            continue
+        rows.append({"job": job, "rx_mbit_s": d["rx_bytes"] * 8 / seconds / 1e6,
+                     "tx_mbit_s": d["tx_bytes"] * 8 / seconds / 1e6,
+                     "pkts_s": (d["rx_pkts"] + d["tx_pkts"]) / seconds})
+    rows.sort(key=lambda r: -(r["rx_mbit_s"] + r["tx_mbit_s"]))
+    return rows
+
+
+def _ring(seq_entries, log_entries, last_seq: int, slots: int = EVT_SLOTS):
+    """Yield (n, raw) for ring entries not yet read; returns through a list with seq and lost."""
+    seq = struct.unpack("<Q", seq_entries[0][1][0][:8])[0] if seq_entries else 0
+    if seq < last_seq:
+        last_seq = 0
+    lost = max(0, seq - last_seq - slots)
+    by_slot = {struct.unpack("<I", k[:4])[0]: v[0] for k, v in log_entries}
+    items = [(n, by_slot[n % slots]) for n in range(max(last_seq, seq - slots), seq) if n % slots in by_slot]
+    return items, seq, lost
+
+
+def _cstr(b: bytes) -> str:
+    return b.split(b"\0", 1)[0].decode(errors="replace")
+
+
+def read_strays(seq_entries, log_entries, last_seq: int, node: str, now_wall=None, now_mono=None):
+    items, seq, lost = _ring(seq_entries, log_entries, last_seq)
+    out = []
+    for n, raw in items:
+        mono, uid, pid, denied, _pad, comm, path = STRAY_EV.unpack(raw[:STRAY_EV.size])
+        out.append({"ts": round(mono_to_epoch(mono, now_wall, now_mono), 3), "node": node, "uid": uid, "pid": pid,
+                    "denied": bool(denied), "by": _cstr(comm), "file": _cstr(path), "seq": n})
+    return out, seq, lost
+
+
+def summarise_strays(events: list[dict]) -> list[dict]:
+    """Group stray execs by user and program, most frequent first."""
+    acc: dict[tuple, dict] = {}
+    for e in events:
+        a = acc.setdefault((e["uid"], e["file"]), {"uid": e["uid"], "file": e["file"], "count": 0, "denied": 0,
+                                                  "last": 0.0, "by": e["by"]})
+        a["count"] += 1
+        a["denied"] += 1 if e["denied"] else 0
+        a["last"] = max(a["last"], e["ts"])
+    return sorted(acc.values(), key=lambda a: -a["count"])
+
+
+def read_ooms(seq_entries, log_entries, last_seq: int, node: str, jobs: dict[int, str], now_wall=None, now_mono=None):
+    items, seq, lost = _ring(seq_entries, log_entries, last_seq)
+    out = []
+    for n, raw in items:
+        mono, cgid, pid, uid, total, anon, filek, shmem, comm = OOM_EV.unpack(raw[:OOM_EV.size])
+        ev = {"ts": round(mono_to_epoch(mono, now_wall, now_mono), 3), "node": node,
+              "job": jobs.get(cgid) if cgid else None, "pid": pid, "uid": uid, "comm": _cstr(comm),
+              "total_vm_mb": total // 1024, "anon_mb": anon // 1024, "file_mb": filek // 1024,
+              "shmem_mb": shmem // 1024, "seq": n}
+        ev["verdict"] = oom_verdict(ev)
+        out.append(ev)
+    return out, seq, lost
+
+
+def oom_verdict(ev: dict) -> str:
+    """One plain sentence on what kind of out-of-memory this was."""
+    rss = ev["anon_mb"] + ev["file_mb"] + ev["shmem_mb"]
+    if rss <= 0:
+        return "No resident memory recorded for the victim."
+    share = lambda k: ev[k] / rss
+    if share("shmem_mb") >= 0.5:
+        return (f"{ev['shmem_mb']} MB of the victim's {rss} MB was shared memory (tmpfs, /dev/shm). "
+                "Files written to /dev/shm or a tmpfs scratch count against the job's memory limit.")
+    if share("file_mb") >= 0.5:
+        return (f"{ev['file_mb']} MB of {rss} MB was file-backed pages. The job was mapping files rather than "
+                "allocating; more memory helps less than reading the data in smaller pieces.")
+    if ev["job"] is None:
+        return (f"The victim held {ev['anon_mb']} MB of its own allocations and was not charged to a job: "
+                "the node ran out, not a job's limit.")
+    return (f"{ev['anon_mb']} MB of {rss} MB was the program's own allocations. The job needs more memory "
+            "than it asked for, or it leaks.")
+
+
+def agent_extras(state: dict, ooms_file: str | None, strays_file: str | None, log=print) -> dict:
+    """Drain the OOM and stray logs into JSON-lines files. Called from the node agent."""
+    node = socket.gethostname().split(".")[0]
+    result = {"ooms": [], "strays": []}
+    jobs = jobs_by_cgid(state["scope"]) if state.get("scope") else {}
+    for key, path, obj, reader in (("ooms", ooms_file, "wwoom", "oom"), ("strays", strays_file, "wwstray", "stray")):
+        seq_path = map_path(obj, f"ww_{reader}_seq")
+        if not path or not os.path.exists(seq_path):
+            continue
+        seq_file = path + ".seq"
+        skey = f"{reader}_seq"
+        if skey not in state and os.path.exists(seq_file):
+            try:
+                state[skey] = int(open(seq_file).read().split()[0])
+            except (ValueError, IndexError):
+                pass
+        args = (dump(seq_path), dump(map_path(obj, f"ww_{reader}_log")), state.get(skey, 0), node)
+        events, seq, lost = read_ooms(*args, jobs) if reader == "oom" else read_strays(*args)
+        if seq != state.get(skey):
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(seq_file, "w") as fh:
+                fh.write(f"{seq}\n")
+        state[skey] = seq
+        if lost:
+            log(f"{lost} {reader} event(s) overwritten before they were read")
+        if events:
+            with open(path, "a") as fh:
+                for e in events:
+                    fh.write(json.dumps(e) + "\n")
+            result[key] = events
     return result

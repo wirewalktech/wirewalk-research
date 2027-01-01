@@ -71,4 +71,47 @@ struct ww_fault_ev {
 	char text[WW_FAULT_TEXT];
 };
 
+/* Per-job network traffic (wwnet), keyed by job cgroup id. */
+struct ww_net_val {
+	__u64 rx_bytes;
+	__u64 tx_bytes;
+	__u64 rx_pkts;
+	__u64 tx_pkts;
+};
+
+/* wwstray: programs started by ordinary users outside any job. */
+struct ww_stray_cfg {
+	__u64 scope_cgid;
+	__u32 scope_level;
+	__u32 enforce;		/* 0: record only. 1: refuse the exec with EPERM */
+	__u32 uid_min;		/* uids below this are system accounts and never checked */
+	__u32 pad;
+};
+
+#define WW_EVT_SLOTS 256	/* ring size for the stray and OOM logs */
+#define WW_FILE_LEN 64
+
+struct ww_stray_ev {
+	__u64 mono_ns;
+	__u32 uid;
+	__u32 pid;
+	__u32 denied;
+	__u32 pad;
+	char comm[16];		/* the program doing the exec */
+	char file[WW_FILE_LEN];	/* what it tried to run */
+};
+
+/* wwoom: what the victim looked like when the OOM killer chose it. */
+struct ww_oom_ev {
+	__u64 mono_ns;
+	__u64 job_cgid;		/* job of the task that hit the limit; 0 outside a job */
+	__u32 pid;
+	__u32 uid;
+	__u64 total_vm_kb;
+	__u64 anon_kb;
+	__u64 file_kb;
+	__u64 shmem_kb;
+	char comm[16];
+};
+
 #endif

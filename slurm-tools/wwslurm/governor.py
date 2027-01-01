@@ -132,7 +132,14 @@ def probe_jobio(cfg: dict, memo: dict) -> float:
     return _probe(cfg, memo)
 
 
-PROBES = {"jobio": probe_jobio, "latency": probe_latency, "command": probe_command, "file": probe_file,
+def probe_jobpower(cfg: dict, memo: dict) -> float:
+    """Measured kW from the node agents' RAPL and GPU readings."""
+    from .energy import probe_jobpower as _probe
+
+    return _probe(cfg, memo)
+
+
+PROBES = {"jobio": probe_jobio, "jobpower": probe_jobpower, "latency": probe_latency, "command": probe_command, "file": probe_file,
           "mmpmon": probe_mmpmon, "schedule": probe_schedule, "fixed": probe_fixed}
 
 

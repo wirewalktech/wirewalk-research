@@ -1,7 +1,7 @@
 # Build the Wirewalk Slurm kernel probes (CO-RE eBPF objects).
 #
 #   make vmlinux.h      # once per build host: types of the running kernel
-#   make                # wwjob, wwfault_*
+#   make                # wwjob, wwfault_*, wwnet, wwstray, wwoom
 #   make sched SCX_INC=/path/to/scx/scheds/include    # wwsched (sched_ext)
 #
 # Needs clang 14+, bpftool and libbpf headers (libbpf-devel / libbpf-dev).
@@ -15,7 +15,8 @@ SCX_INC ?=
 CFLAGS_BPF = -g -O2 -Wall -Werror -target bpf -mcpu=v3 -D__TARGET_ARCH_$(ARCH) \
 	-I$(VMLINUX_DIR) -I$(LIBBPF_INC) -I.
 
-OBJS = wwjob.bpf.o wwfault_mc.bpf.o wwfault_mce.bpf.o wwfault_console.bpf.o wwfault_link.bpf.o
+OBJS = wwjob.bpf.o wwfault_mc.bpf.o wwfault_mce.bpf.o wwfault_console.bpf.o wwfault_link.bpf.o \
+	wwnet.bpf.o wwstray.bpf.o wwoom.bpf.o
 
 all: $(OBJS)
 

@@ -15,7 +15,7 @@ Slurm does not ship with.
 | **Job fingerprints** | Recognises a job you ran before; sizes time and memory from history; warns about repeat failures | `wwslurm fp advise job.sh` |
 | **Tide controller** | On Slinky, lends idle GPU nodes to inference and takes them back when the queue fills | `wwslurm tide` |
 | **Workload table** | Slurm jobs and Kubernetes pods on the same nodes, in one list | `wwslurm workloads` |
-| **Kernel probes** | Per-job GPFS/Lustre/NFS I/O, automatic checkpoint detection, hardware faults as they happen, and a job-first CPU scheduler, all as eBPF | `wwslurm knode` ([`kernel/`](kernel/README.md)) |
+| **Kernel probes** | Per-job GPFS/Lustre/NFS I/O and network traffic, automatic checkpoint detection, hardware faults as they happen, OOM forensics, stray-process control, per-job power, and a job-first CPU scheduler | `wwslurm knode` ([`kernel/`](kernel/README.md)) |
 
 Python 3.9 or later, standard library only. The preemption plugin is C and the
 job-submit hook is Lua, both built against your Slurm.
@@ -41,7 +41,7 @@ commands it would run and does nothing until you add `--apply`.
 Run the checks yourself:
 
 ```sh
-python3 -m pytest                                   # 64 unit tests, a few seconds
+python3 -m pytest                                   # 77 unit tests, a few seconds
 SLURM_PREFIX=/opt/slurm tests/integration/run.sh    # 19 end-to-end checks, about five minutes
 ```
 

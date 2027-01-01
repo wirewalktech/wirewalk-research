@@ -6,7 +6,8 @@
 #
 # It writes and reads a 100 MB file from inside a stand-in job cgroup, checks
 # the per-job counters and the checkpoint record, then unloads everything.
-# It does not load the scheduler; see the README for that.
+# It also checks network accounting and the stray-program log when those load.
+# It does not load the scheduler and never turns on stray enforcement.
 set -u
 OBJ=$(cd "${1:-$(dirname "$0")}" && pwd)
 DIR=${2:-/tmp}
@@ -38,7 +39,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if $W knode load --objects "$OBJ" --all-fs --ckpt-min-mb 64; then ok "probes loaded and attached"; else bad "probes failed to load"; exit 1; fi
+if $W knode load --objects "$OBJ" --all-fs --ckpt-min-mb 64 --with oom,net,strays; then ok "probes loaded and attached"; else bad "probes failed to load"; exit 1; fi
 
 # Do the I/O from inside the stand-in job cgroup.
 ( echo $BASHPID > "$cg/cgroup.procs"
@@ -89,6 +90,38 @@ PY
 else
   echo "SKIP  no fault source loaded on this kernel"
 fi
+
+# Network accounting: three pings to loopback from inside the stand-in job.
+if [ -d /sys/fs/bpf/wwslurm/wwnet ]; then
+  ( echo $BASHPID > "$cg/cgroup.procs"; ping -c 3 -q 127.0.0.1 >/dev/null 2>&1 )
+  python3 - "$JOB" <<'PY' && ok "per-job network accounting" || bad "per-job network accounting"
+import sys
+from wwslurm import kernel as k
+net = k.read_net(k.dump(k.map_path("wwnet", "ww_net")), k.jobs_by_cgid(k.find_scope()[0])).get(sys.argv[1])
+print(f"  {net}")
+sys.exit(0 if net and net["tx_pkts"] >= 3 else 1)
+PY
+else
+  echo "SKIP  wwnet did not load"
+fi
+
+# Strays, record-only: run a program as an ordinary user outside any job.
+if [ -d /sys/fs/bpf/wwslurm/wwstray ]; then
+  setpriv --reuid=65534 --regid=65534 --clear-groups /bin/true 2>/dev/null
+  python3 - <<'PY' && ok "stray program recorded (and not blocked)" || bad "stray program not recorded"
+import sys
+from wwslurm import kernel as k
+ev, seq, _ = k.read_strays(k.dump(k.map_path("wwstray", "ww_stray_seq")), k.dump(k.map_path("wwstray", "ww_stray_log")), 0, "selftest")
+hit = [e for e in ev if e["uid"] == 65534 and e["file"].endswith("/true")]
+print(f"  {hit[-1:]}")
+sys.exit(0 if hit and not hit[-1]["denied"] else 1)
+PY
+else
+  echo "SKIP  wwstray did not load (needs the bpf LSM)"
+fi
+
+[ -d /sys/fs/bpf/wwslurm/wwoom ] && echo "INFO  wwoom loaded; it is exercised only by a real out-of-memory kill" \
+  || echo "SKIP  wwoom did not load (needs kernel 6.8 or later)"
 
 [ $fail -eq 0 ] && echo "SELFTEST PASSED" || echo "SELFTEST FAILED"
 exit $fail

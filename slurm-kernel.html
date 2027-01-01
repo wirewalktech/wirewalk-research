@@ -1,0 +1,71 @@
+---
+layout: default
+title: Slurm kernel probes — what the kernel knows about your jobs
+permalink: /tools/slurm/kernel/
+description: eBPF probes for Slurm compute nodes that measure per-job GPFS, Lustre and NFS I/O, detect checkpoints, report hardware faults, explain out-of-memory kills, find stray processes, account network traffic and power per job, and schedule job tasks first.
+---
+<style>
+.tool-page pre{background:var(--dark);color:#e8efe9;padding:18px 20px;border-radius:5px;overflow-x:auto;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:18px 0}
+.tool-page code{font:0.92em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.tool-page p code,.tool-page li code,.tool-page td code{background:var(--pale);padding:1px 5px;border-radius:3px}
+.tool-page table{margin:18px 0}.tool-page th,.tool-page td{text-align:left;padding:9px 12px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}
+.tool-page .scroll{overflow-x:auto}
+</style>
+<div class="wrap"><header class="page-head"><p class="eyebrow">Open tools · Slurm · eBPF</p><h1>What the kernel knows about your jobs.</h1><p>The scheduler sees what a job asked for. The kernel sees what it is doing: which filesystem it is hammering, when it last saved, what its memory was made of when it died. These probes bring that back to Slurm without a kernel module.</p><div class="actions"><a class="button" href="https://github.com/wirewalktech/wirewalk-research/tree/main/slurm-tools/kernel">Get the code ↗</a><a class="text-link" href="/tools/slurm/">Back to the Slurm tools →</a></div></header></div>
+
+<section class="section pale"><div class="wrap"><div class="note"><strong>Status: compiled, not yet loaded.</strong> All nine eBPF programs build clean and their user-space side passes 27 unit tests, but none has run in a kernel yet. The workspace they were written in refuses the <code>bpf()</code> system call. A ten-second self-test script is included; run it on one node before anything else. This page will change when that has happened.</div></div></section>
+
+<section class="section wrap tool-page"><div class="prose">
+<p class="eyebrow">The probes</p>
+<h2>Eight things the scheduler could not see</h2>
+<div class="scroll"><table>
+<tr><th>Probe</th><th>What it reports</th><th>What uses it</th></tr>
+<tr><td>Per-job filesystem I/O</td><td>Bytes, calls, opens and fsyncs per job and filesystem, including GPFS, Lustre and NFS, which the cgroup io controller cannot account for</td><td>Storage back-pressure runs on measured load</td></tr>
+<tr><td>Checkpoint detection</td><td>A job closing a large file it just wrote</td><td>Lost-work preemption, with no change to jobs</td></tr>
+<tr><td>Fault events</td><td>Memory errors, machine checks, NVIDIA Xid lines and link drops as they happen</td><td>Node trust score, without log scraping</td></tr>
+<tr><td>Job-first CPU scheduler</td><td>A sched_ext scheduler that runs job tasks ahead of system daemons</td><td>Less operating-system noise under tightly coupled jobs</td></tr>
+<tr><td>Network accounting</td><td>Bytes and packets per job over the kernel network stack</td><td>Finding the job pulling a dataset over the management network</td></tr>
+<tr><td>Stray programs</td><td>User programs started outside any job, through cron or <code>systemd --user</code></td><td>A report first; refusal if you choose</td></tr>
+<tr><td>OOM forensics</td><td>What an out-of-memory victim's memory was made of when it was chosen</td><td>Telling "needs more memory" from "filled /dev/shm"</td></tr>
+<tr><td>Per-job power</td><td>RAPL and GPU watts, split by each job's CPU time and GPU use</td><td>The power budget runs on measured draw</td></tr>
+</table></div>
+
+<h2>Why eBPF and not a kernel module</h2>
+<p>Compute nodes already pin their kernel version for the parallel filesystem client, the InfiniBand stack and the GPU driver. One more out-of-tree module is one more thing that blocks every kernel update. These programs are loaded into a running kernel with <code>bpftool</code>, checked by the kernel's verifier before they run, and removed with one command. They are built once and copied to every node.</p>
+<p>The probes observe. Enforcement stays in the scheduler, where Slurm already knows how to make a job wait. The one exception is the stray-program check, which can refuse an exec, and it ships switched to record-only.</p>
+
+<h2>First run on a node</h2>
+<pre>cd wirewalk-research/slurm-tools/kernel
+make vmlinux.h &amp;&amp; make
+sudo ./selftest.sh . /gpfs/gpfs0/scratch</pre>
+<p>The self-test loads the probes, writes and reads 100 MB from inside a stand-in job cgroup, checks the counters and the checkpoint record, sends three pings, runs one program as an ordinary user outside any job, and unloads everything. It never turns on enforcement and does not load the scheduler.</p>
+<pre>wwslurm knode check        # what this node's kernel supports
+wwslurm knode load --with oom,net
+wwslurm knode top          # busiest jobs by filesystem I/O
+wwslurm knode net          # busiest jobs by network traffic
+wwslurm knode energy       # watts per job
+wwslurm knode strays       # who ran what outside a job
+wwslurm knode unload</pre>
+
+<h2>What each node needs</h2>
+<div class="scroll"><table>
+<tr><th>For</th><th>Requirement</th></tr>
+<tr><td>Everything</td><td>cgroup v2 with Slurm's <code>cgroup/v2</code> plugin, a kernel with BTF (5.5 or later; RHEL 8.2+ and 9 qualify), <code>bpftool</code> 7.2 or later</td></tr>
+<tr><td>OOM forensics</td><td>Kernel 6.8 or later</td></tr>
+<tr><td>Stray programs</td><td><code>bpf</code> in the kernel's active LSM list</td></tr>
+<tr><td>Job-first scheduler</td><td>Linux 6.12 or later with sched_ext</td></tr>
+<tr><td>Per-job power</td><td>RAPL counters under <code>/sys/class/powercap</code>; <code>nvidia-smi</code> for GPUs</td></tr>
+</table></div>
+
+<h2>Limits worth knowing before you rely on it</h2>
+<ul>
+<li><strong>I/O through <code>mmap</code> or io_uring is not counted.</strong> A job that maps its dataset looks idle, and a checkpoint written that way is not detected.</li>
+<li><strong>RDMA traffic is invisible to network accounting.</strong> It bypasses the kernel. On an InfiniBand cluster you see IPoIB and Ethernet only.</li>
+<li><strong>Checkpoint detection guesses from file names.</strong> Without that filter a job writing large output would look as if it checkpointed constantly. Check the pattern against what your users write.</li>
+<li><strong>Power is not a wall-socket reading.</strong> Fans, power supplies and drives are outside RAPL. Calibrate once against a PDU.</li>
+<li><strong>Stray enforcement belongs on compute nodes only,</strong> after at least a week of reading the record-only list. On a login node it would lock every user out.</li>
+<li><strong>The scheduler is experimental.</strong> It has never scheduled a task. The kernel ejects a sched_ext scheduler that errors or stalls and returns to the default by itself, which is what makes trying it on one drained node reasonable.</li>
+</ul>
+<p>The <a href="https://github.com/wirewalktech/wirewalk-research/blob/main/slurm-tools/kernel/README.md">full reference</a> covers configuration and the reasoning behind each probe.</p>
+<p style="margin-top:28px"><a class="button" href="/contact/?service=research-hpc-assessment">Talk to us about your cluster ↗</a></p>
+</div></section>

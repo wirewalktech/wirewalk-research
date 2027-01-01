@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from . import __version__, fingerprint, governor, kernel, tide, trust
+from . import __version__, energy, fingerprint, governor, kernel, tide, trust
 from .collect import collect_live, load_snapshot, save_snapshot
 from .explain import explain
 from .planner import INF, apply_scenario, compare, plan
@@ -295,13 +295,67 @@ def cmd_knode(args) -> int:
     a = args.action
     if a == "check":
         bad = 0
-        for what, ok, detail in kernel.preflight():
+        for what, ok, detail in kernel.preflight() + kernel.preflight_extras():
             print(f"  {'ok  ' if ok else 'NO  '} {what:<24} {detail}")
             bad += 0 if ok else 1
         return 1 if bad else 0
     if a == "load":
         kernel.load_all(args.objects, watch=args.fs or kernel.DEFAULT_WATCH, all_fs=args.all_fs,
                         ckpt_min_mb=args.ckpt_min_mb, faults=not args.no_faults)
+        extras = [x for x in args.extras.split(",") if x]
+        bad = [x for x in extras if x not in kernel.EXTRAS]
+        if bad:
+            sys.exit(f"unknown --with value(s): {', '.join(bad)}; choose from {', '.join(kernel.EXTRAS)}")
+        for x in extras:
+            try:
+                if x == "oom":
+                    kernel.load_oom(args.objects)
+                    print("wwoom loaded")
+                elif x == "net":
+                    print(f"wwnet loaded and attached to {kernel.load_net(args.objects)}")
+                elif x == "strays":
+                    kernel.load_strays(args.objects, args.enforce, args.uid_min, args.allow_uid or [])
+                    print("wwstray loaded, " + ("REFUSING execs outside jobs" if args.enforce else "recording only"))
+            except kernel.KernelError as exc:
+                kernel.unload({"oom": "wwoom", "net": "wwnet", "strays": "wwstray"}[x])
+                print(f"{x} skipped: {exc}")
+        return 0
+    if a == "net":
+        scope = kernel.find_scope()[0]
+        path = kernel.map_path("wwnet", "ww_net")
+        first = kernel.read_net(kernel.dump(path), kernel.jobs_by_cgid(scope))
+        time.sleep(args.interval)
+        rows = kernel.net_rates(first, kernel.read_net(kernel.dump(path), kernel.jobs_by_cgid(scope)), args.interval)
+        print(f"  {'JOB':<12}{'RX Mbit/s':>11}{'TX Mbit/s':>11}{'PKTS/s':>10}")
+        for r in rows[: args.limit]:
+            print(f"  {r['job']:<12}{r['rx_mbit_s']:>11.1f}{r['tx_mbit_s']:>11.1f}{r['pkts_s']:>10.0f}")
+        return 0
+    if a == "strays":
+        ev, _, lost = kernel.read_strays(kernel.dump(kernel.map_path("wwstray", "ww_stray_seq")),
+                                         kernel.dump(kernel.map_path("wwstray", "ww_stray_log")), 0, "")
+        print(f"  {'UID':<8}{'COUNT':>6}{'DENIED':>8}  {'LAST':<20}PROGRAM (started by)")
+        for r in kernel.summarise_strays(ev)[: args.limit]:
+            print(f"  {r['uid']:<8}{r['count']:>6}{r['denied']:>8}  {fmt_time(r['last']):<20}{r['file']} ({r['by']})")
+        if lost:
+            print(f"  {lost} older event(s) have scrolled out of the log")
+        return 0
+    if a == "energy":
+        if args.dir:
+            c = energy.cluster_power(args.dir)
+            print(f"{c['fresh']} node(s) reporting: {c['kw']:.1f} kW measured, {c['unattributed_kw']:.1f} kW not "
+                  "attributed to a job")
+            rows = c["jobs"]
+        else:
+            scope = kernel.find_scope()[0]
+            first = energy.sample(scope, kernel.CGROOT)
+            time.sleep(args.interval)
+            res = energy.step(first, energy.sample(scope, kernel.CGROOT), energy.query_gpus(), args.overhead)
+            print(f"node: {res['node_w']:.0f} W measured over {res['seconds']} s, "
+                  f"{res['unattributed_w']:.0f} W not attributed to a job")
+            rows = res["jobs"]
+        print(f"  {'JOB':<12}{'WATTS':>8}{'CPU+MEM':>9}{'GPU':>8}")
+        for r in rows[: args.limit]:
+            print(f"  {r['job']:<12}{r['watts']:>8.0f}{r['cpu_w']:>9.0f}{r['gpu_w']:>8.0f}")
         return 0
     if a == "unload":
         kernel.unload_all()
@@ -327,8 +381,19 @@ def cmd_knode(args) -> int:
             try:
                 kernel.agent_step(state, args.io_dir, args.faults, not args.no_mark,
                                   None if args.any_large_file else args.pattern)
+                kernel.agent_extras(state, args.ooms, args.strays)
             except kernel.KernelError as exc:
                 print(f"agent: {exc}", file=sys.stderr, flush=True)
+            if args.power_dir:
+                try:
+                    scope = state.get("scope") or kernel.find_scope()[0]
+                    cur = energy.sample(scope, kernel.CGROOT)
+                    if "power" in state:
+                        energy.write_node_power(args.power_dir, energy.step(state["power"], cur, energy.query_gpus(),
+                                                                            args.overhead))
+                    state["power"] = cur
+                except (kernel.KernelError, OSError) as exc:
+                    print(f"agent: power: {exc}", file=sys.stderr, flush=True)
             if args.once:
                 return 0
             time.sleep(args.interval)
@@ -497,8 +562,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_ckpt)
 
     p = sub.add_parser("knode", help="kernel probes on a compute node: per-job I/O, checkpoints, faults, scheduler")
-    p.add_argument("action", choices=["check", "load", "unload", "top", "agent", "sched-load", "sched-unload",
-                                      "sched-status"])
+    p.add_argument("action", choices=["check", "load", "unload", "top", "net", "energy", "strays", "agent",
+                                      "sched-load", "sched-unload", "sched-status"])
+    p.add_argument("--with", dest="extras", default="oom",
+                   help="extra probes to load, comma separated: oom,net,strays (default: oom)")
+    p.add_argument("--enforce", action="store_true",
+                   help="strays: refuse programs started outside a job (default: record only)")
+    p.add_argument("--uid-min", type=int, default=1000, help="strays: lowest uid that is checked")
+    p.add_argument("--allow-uid", action="append", type=int, help="strays: uid allowed outside jobs; repeatable")
+    p.add_argument("--ooms", help="agent: append OOM records to this JSON-lines file")
+    p.add_argument("--strays", help="agent: append stray-program records to this JSON-lines file")
+    p.add_argument("--power-dir", help="agent: publish this node's per-job power here (shared directory)")
+    p.add_argument("--overhead", type=float, default=1.0,
+                   help="energy: multiply measured watts by this to match a PDU reading")
     p.add_argument("--objects", default="/usr/local/lib/wwslurm/bpf", help="directory holding the *.bpf.o files")
     p.add_argument("--fs", action="append", help="filesystem to count (name or magic); repeatable")
     p.add_argument("--all-fs", action="store_true", help="count every filesystem")
@@ -506,7 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-faults", action="store_true")
     p.add_argument("--interval", type=float, default=10)
     p.add_argument("--limit", type=int, default=20)
-    p.add_argument("--dir", help="top: read every node's rate file from this directory")
+    p.add_argument("--dir", help="top, energy: read every node's file from this directory")
     p.add_argument("--io-dir", help="agent: publish this node's per-job rates here (shared directory)")
     p.add_argument("--faults", help="agent: append fault events to this JSON-lines file")
     p.add_argument("--no-mark", action="store_true", help="agent: do not report checkpoints to Slurm")
