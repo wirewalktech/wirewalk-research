@@ -119,10 +119,20 @@ grep -q 'shown=0' /proc/wwhung && ok "table empties when the tasks wake" || fail
 check "module unloads" rmmod wwhung
 check "test helper unloads" rmmod wwtest_block
 
+# On a debug kernel with kmemleak, ask it whether anything was leaked.
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+KML=/sys/kernel/debug/kmemleak
+if [ -e $KML ]; then
+	echo "=== kmemleak"
+	echo scan > $KML; sleep 6; echo scan > $KML
+	if [ -s $KML ]; then cat $KML; fail "kmemleak reports unreferenced objects"; else ok "kmemleak: nothing leaked"; fi
+fi
+
 echo "=== kernel log"
 dmesg | grep -E 'wwpcache:|wwhung:' | sed 's/^/  /'
 # "Call Trace" is expected twice: the two stacks log_stack=1 asked for.
-if dmesg | grep -E 'BUG|WARNING|Oops|rcu.*stall|lockdep|leak|refcount|scheduling while atomic' ||
+# Lockdep, KASAN, atomic-sleep and refcount reports all start with BUG: or WARNING:.
+if dmesg | grep -E 'BUG:|WARNING:|Oops|rcu.*stall|unreferenced object' ||
    [ "$(dmesg | grep -c 'Call Trace')" -ne 2 ]; then
 	fail "kernel complained"
 else

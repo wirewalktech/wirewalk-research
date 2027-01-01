@@ -38,6 +38,7 @@ Read this before loading anything on a node people depend on.
 | 5.14.0-741.38.1.el9_9 (Rocky 9) | clean | All checks pass in a QEMU VM. `wwhung` cannot name the blocking function on this kernel; see below. |
 | 6.8.0-163 (Ubuntu 24.04) | clean, also with `W=1` and through DKMS | All checks pass in a QEMU VM |
 | 7.0.0-56 (Ubuntu 24.04 HWE) | clean, also with `W=1` | All checks pass in a QEMU VM |
+| 6.8.12 built with KASAN, lockdep (`PROVE_LOCKING`, `PROVE_RCU`), `DEBUG_ATOMIC_SLEEP` and kmemleak | clean | All checks pass in a QEMU VM with no report from any of the checkers |
 
 The test boots each kernel, loads the modules, and runs about forty checks:
 exact page counts per tree and per file, a drop that frees one tree and
@@ -46,6 +47,12 @@ created and deleted underneath, unmount afterwards (which fails if an inode
 reference leaked), a task put into uninterruptible sleep inside a Slurm-style
 job cgroup and found with the right job id, state and function, unload, and a
 kernel log free of warnings. `make test-vm` reruns it; it needs no root.
+
+The fourth row is the one that matters most for code like this. Distribution
+kernels ship with the lock and memory checkers off, so a use-after-free or a
+sleep under a spinlock can pass every functional test. The debug kernel runs
+the same checks with those checkers on, including the walks during file
+churn.
 
 What has **not** been done:
 

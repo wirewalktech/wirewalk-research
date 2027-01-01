@@ -11,6 +11,8 @@
 #   KDIR, MODROOT for a kernel unpacked from packages and not installed:
 #                 its build tree, and the directory that holds its lib/modules
 #   WORK          scratch directory (default /tmp/wwhpc-vm)
+#   MEM, TIMEOUT  VM memory in MB (1024) and time limit in seconds (900);
+#                 a kernel built with KASAN and lockdep wants more of both
 #
 # Needs: qemu-system-x86_64, a static busybox, cpio, mke2fs, gcc with static
 # libc, and the kernel build tree for each KVER. No root, no KVM required
@@ -69,7 +71,7 @@ for KVER in "$@"; do
 	mke2fs -q -t ext4 -F "$W/disk.img"
 
 	echo "== $KVER: boot ($accel)"
-	timeout 900 qemu-system-x86_64 -accel $accel -m 1024 -smp 2 -nographic -no-reboot \
+	timeout "${TIMEOUT:-900}" qemu-system-x86_64 -accel $accel -m "${MEM:-1024}" -smp 2 -nographic -no-reboot \
 		-kernel "$KERNEL" -initrd "$W/initramfs.gz" \
 		-drive file="$W/disk.img",format=raw,if=virtio \
 		-append "console=ttyS0 panic=-1 loglevel=4" >"$W/console.log" 2>&1 </dev/null || true
