@@ -8,6 +8,7 @@ exclude:
   - README.md
   - tools
   - slurm-tools
+  - hpc-kernels
   - Gemfile
   - Gemfile.lock
   - AGENTS.md

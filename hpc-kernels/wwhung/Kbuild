@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := wwhung.o
+
+# Naming the function a task sleeps in needs stack_trace_save_tsk(), which
+# some older kernels (RHEL 9's 5.14 among them) do not export to modules.
+# Ask the kernel being built against instead of guessing from its version.
+wh-symvers := $(objtree)/Module.symvers
+ccflags-y += $(if $(shell grep -w stack_trace_save_tsk $(wh-symvers) 2>/dev/null),-DWH_HAVE_STACK_SAVE_TSK)
+ccflags-y += $(if $(shell grep -w sched_show_task $(wh-symvers) 2>/dev/null),-DWH_HAVE_SCHED_SHOW_TASK)

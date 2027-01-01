@@ -1,0 +1,96 @@
+#!/bin/sh
+# wwpcache: page cache per filesystem, directory tree or file.
+# Front end for the wwpcache kernel module (/proc/wwpcache). Run as root.
+#
+#   wwpcache                 page cache held by each mounted filesystem
+#   wwpcache stat PATH       totals for the mount, directory tree or file
+#   wwpcache top [-n N] PATH the N files under PATH holding the most cache
+#   wwpcache drop PATH       drop clean page cache under PATH only
+#
+# PATH at a mount point means the whole filesystem; any other directory means
+# that tree; a regular file means that file.
+PROC=/proc/wwpcache
+
+die() { echo "wwpcache: $*" >&2; exit 1; }
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+# Send one command to the module and print its answer.
+ask() {
+	[ -e "$PROC" ] || die "$PROC not found: is the wwpcache module loaded?"
+	exec 3<>"$PROC" || die "cannot open $PROC (are you root?)"
+	if ! printf '%s\n' "$1" >&3 2>/dev/null; then
+		exec 3>&-
+		return 1
+	fi
+	cat <&3
+	exec 3>&-
+}
+
+abspath() {
+	[ -e "$1" ] || die "$1: no such file or directory"
+	readlink -f -- "$1"
+}
+
+# "key=value ..." line on stdin -> value of key $1
+field() { tr ' ' '\n' | sed -n "s/^$1=//p"; }
+
+mb() { awk -v kb="$1" 'BEGIN { printf "%.1f", kb / 1024 }'; }
+
+cmd_stat() {
+	p=$(abspath "$1") || exit 1
+	out=$(ask "stat $p") || die "stat $p failed"
+	echo "$out" | tr ' ' '\n'
+}
+
+cmd_top() {
+	n=10
+	if [ "$1" = "-n" ]; then n=$2; shift 2; fi
+	[ -n "$1" ] || usage 1
+	p=$(abspath "$1") || exit 1
+	out=$(ask "top $n $p") || die "top $p failed"
+	hdr=$(echo "$out" | sed -n 1p)
+	echo "$(mb "$(echo "$hdr" | field cached_kb)") MB cached in $(echo "$hdr" | field cached_inodes) files ($(echo "$hdr" | field scope) scope, $(echo "$hdr" | field fstype) on $(echo "$hdr" | field dev)); paths are relative to the filesystem root"
+	echo "$out" | sed 1d | awk -F'\t' '{ printf "%10.1f MB  %s\n", $1 / 1024, $2 }'
+}
+
+cmd_drop() {
+	p=$(abspath "$1") || exit 1
+	out=$(ask "drop $p") || die "drop $p failed"
+	echo "dropped $(mb "$(echo "$out" | field dropped_kb)") MB from $(echo "$out" | field dropped_inodes) files; $(mb "$(echo "$out" | field left_kb)") MB left (dirty, mapped or in use) [$(echo "$out" | field scope) scope, $(echo "$out" | field ms) ms]"
+	nn=$(echo "$out" | field noname_kb)
+	if [ "${nn:-0}" -gt 0 ]; then
+		echo "note: $(mb "$nn") MB on this filesystem belongs to cached files with no name in memory; a tree-scoped drop cannot place them and leaves them alone"
+	fi
+}
+
+cmd_report() {
+	printf '%-10s %-12s %12s %10s  %s\n' FSTYPE DEV CACHED_MB FILES MOUNTPOINT
+	# One line per filesystem: prefer the mount of its root directory.
+	awk '{
+		for (i = 7; i <= NF; i++) if ($i == "-") break
+		fs = $(i + 1)
+		if (fs ~ /^(proc|sysfs|cgroup|cgroup2|devtmpfs|devpts|debugfs|tracefs|securityfs|pstore|bpf|configfs|fusectl|mqueue|hugetlbfs|autofs|binfmt_misc|rpc_pipefs|nsfs|efivarfs|selinuxfs|overlay|ramfs|rootfs)$/) next
+		if ($4 != "/") next
+		if (!($3 in seen)) { seen[$3] = 1; print $5 }
+	}' /proc/self/mountinfo |
+	while IFS= read -r mnt; do
+		mnt=$(printf '%b' "$(printf '%s' "$mnt" | sed 's/\\\([0-7][0-7][0-7]\)/\\0\1/g')")
+		out=$(ask "stat $mnt" 2>/dev/null) || continue
+		printf '%s\t%s\t%s\t%s\t%s\n' \
+			"$(echo "$out" | field cached_kb)" \
+			"$(echo "$out" | field fstype)" \
+			"$(echo "$out" | field dev)" \
+			"$(echo "$out" | field cached_inodes)" "$mnt"
+	done | sort -t "$(printf '\t')" -k1,1nr |
+	awk -F'\t' '{ printf "%-10s %-12s %12.1f %10d  %s\n", $2, $3, $1 / 1024, $4, $5 }'
+}
+
+case "${1:-report}" in
+report) cmd_report ;;
+stat)   [ -n "$2" ] || usage 1; cmd_stat "$2" ;;
+top)    shift; cmd_top "$@" ;;
+drop)   [ -n "$2" ] || usage 1; cmd_drop "$2" ;;
+-h|--help|help) usage 0 ;;
+*)      usage 1 ;;
+esac

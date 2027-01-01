@@ -1,0 +1,56 @@
+#!/bin/sh
+# wwhung: tasks stuck in uninterruptible sleep, by job and driver.
+# Front end for the wwhung kernel module (/proc/wwhung). Run as root.
+#
+#   wwhung            every task blocked longer than the module's min_secs
+#   wwhung --jobs     one line per job and place: how many tasks, longest wait
+#   wwhung --check    for Slurm's HealthCheckProgram: prints nothing and
+#                     exits 0 when nothing is blocked; otherwise prints one
+#                     line and exits 2
+#   wwhung --check --min 120    the same, counting only waits of 120 s or more
+PROC=/proc/wwhung
+
+[ -r "$PROC" ] || { echo "wwhung: cannot read $PROC: is the module loaded, are you root?" >&2; exit 1; }
+
+mode=table
+min=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--jobs)  mode=jobs ;;
+	--check) mode=check ;;
+	--min)   min=$2; shift ;;
+	-h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "wwhung: unknown option $1" >&2; exit 1 ;;
+	esac
+	shift
+done
+
+case $mode in
+table)
+	awk -F'\t' -v min="$min" '
+		/^#/ { foot = $0; next }
+		NR == 1 || $5 >= min { printf "%-8s %-8s %-6s %-5s %6s %-10s %-40s %-16s %s\n", $1, $2, $3, $4, $5, $6, $7, $8, $9 }
+		END { print foot }' "$PROC"
+	;;
+jobs)
+	awk -F'\t' -v min="$min" '
+		/^#/ || NR == 1 { next }
+		$5 >= min { k = $6 "\t" $7; n[k]++; if ($5 > mx[k]) mx[k] = $5 }
+		END {
+			printf "%-10s %6s %8s  %s\n", "JOB", "TASKS", "MAX_SECS", "WHERE"
+			for (k in n) { split(k, a, "\t"); printf "%-10s %6d %8d  %s\n", a[1], n[k], mx[k], a[2] }
+		}' "$PROC"
+	;;
+check)
+	awk -F'\t' -v min="$min" '
+		/^#/ || NR == 1 { next }
+		$5 >= min { n++; w[$7]++; if ($5 > mx) mx = $5 }
+		END {
+			if (!n) exit 0
+			s = ""
+			for (k in w) s = s (s == "" ? "" : ", ") w[k] " in " k
+			printf "wwhung: %d tasks blocked, longest %d s: %s\n", n, mx, s
+			exit 2
+		}' "$PROC"
+	;;
+esac
